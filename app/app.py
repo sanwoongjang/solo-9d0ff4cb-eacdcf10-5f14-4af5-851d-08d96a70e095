@@ -5,6 +5,7 @@
   GET  /api/status        镜像与整理状态(含实际占用字节、跳过块)
   GET  /api/blocks/<n>    读一个 4 KiB 块
   PUT  /api/blocks/<n>    写一个 4 KiB 块(?policy=wait|skip)
+  GET  /api/audit         区间核对:空洞 / 占盘全零(含预分配)/ 非零连续区间
   POST /api/reclaim/start ?policy=wait|skip   扫描并在释放前暂停
   POST /api/reclaim/pause                    块边界暂停
   POST /api/reclaim/resume                   手动继续
@@ -17,7 +18,16 @@ import os
 
 from flask import Flask, jsonify, render_template, request
 
-from core import BLOCK_SIZE, BlockError, DiskImage, ReclaimBusyError, ReclaimManager
+from core import (
+    BLOCK_SIZE,
+    MAX_AUDIT_BLOCKS,
+    AllocationUnsupportedError,
+    BlockError,
+    DiskImage,
+    RangeChangedError,
+    ReclaimBusyError,
+    ReclaimManager,
+)
 
 IMAGE_PATH = os.environ.get("IMAGE_PATH", "/data/disk.img")
 
@@ -48,8 +58,29 @@ def status():
             "image_size": image.size,
             "allocated_bytes": image.blocks_on_disk_bytes(),
             "block_size": BLOCK_SIZE,
+            "max_audit_blocks": MAX_AUDIT_BLOCKS,
         }
     )
+    try:
+        # 轮询只读探测,不强制回写脏页;正式核对仍走 sync=True
+        _, source = image.allocation_map(sync=False)
+        st.update(
+            {
+                "allocation_supported": True,
+                "allocation_source": source,
+                "allocation_degraded": source != "fiemap",
+                "allocation_error": None,
+            }
+        )
+    except AllocationUnsupportedError as exc:
+        st.update(
+            {
+                "allocation_supported": False,
+                "allocation_source": None,
+                "allocation_degraded": False,
+                "allocation_error": str(exc),
+            }
+        )
     return jsonify(st)
 
 
@@ -97,6 +128,46 @@ def write_block(block_no: int):
         if not result["readback_ok"]:
             return jsonify(result), 500
     return jsonify(result)
+
+
+@app.get("/api/audit")
+def audit():
+    """区间核对:?start=<起始块>&count=<块数,最多 256>。
+
+    分配信息与读回字节在同一次持锁快照内取得;区间持续变化返回 409
+    提示重查;底层文件系统无法提供分配信息时返回 501 并说明原因。
+    """
+    try:
+        start = int(request.args.get("start", "0"))
+        count = int(request.args.get("count", str(MAX_AUDIT_BLOCKS)))
+    except (TypeError, ValueError):
+        return _error(BlockError("start 与 count 必须是整数"))
+    try:
+        result = manager.audit_range(start, count)
+    except RangeChangedError as exc:
+        return _error(exc, 409)
+    except AllocationUnsupportedError as exc:
+        return (
+            jsonify(
+                {
+                    "error": str(exc),
+                    "allocation_supported": False,
+                    "reason": f"[{errno_name(exc.errno)}] {exc.strerror or exc}",
+                }
+            ),
+            501,
+        )
+    except BlockError as exc:
+        return _error(exc, 400)
+    return jsonify(result)
+
+
+def errno_name(code: int | None) -> str:
+    import errno as _errno
+
+    if code is None:
+        return "UNKNOWN"
+    return _errno.errorcode.get(code, str(code))
 
 
 @app.post("/api/reclaim/start")

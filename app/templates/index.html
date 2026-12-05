@@ -32,6 +32,12 @@
   table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
   th, td { border: 1px solid var(--bd); padding: 6px 8px; text-align: left; }
   .fail { color: var(--err); font-weight: 600; }
+  .cls-hole { color: var(--accent); font-weight: 600; }
+  .cls-zero_allocated { color: var(--warn); font-weight: 600; }
+  .cls-nonzero { color: var(--ok); font-weight: 600; }
+  .warn-banner { background:#fff8c5; border:1px solid #d4a72c; color:var(--warn);
+                 border-radius:6px; padding:10px 12px; margin-top:10px; font-size:13px; }
+  .audit-meta { font-size:12px; color:#57606a; margin-top:6px; }
   #toast { position: fixed; right: 20px; bottom: 20px; max-width: 380px; }
   .toast-item { border-radius: 6px; padding: 10px 14px; margin-top: 8px; color:#fff; font-size: 13px; }
   .toast-ok { background: var(--ok); } .toast-err { background: var(--err); } .toast-info { background: var(--accent); }
@@ -74,6 +80,29 @@
   <div id="fail-wrap" hidden>
     <table><thead><tr><th>释放失败块号</th><th>错误</th></tr></thead><tbody id="fail-body"></tbody></table>
     <div class="msg">标记失败块后镜像仍可正常读写,可再次扫描整理。</div>
+  </div>
+</div>
+
+<div class="card">
+  <strong>区间核对(同样读回全零,区分空洞与占盘零块)</strong>
+  <div class="row">
+    <label>起始块号 <input type="number" id="audit-start" min="0" value="0"></label>
+    <label>块数(≤ <span id="audit-max">256</span>) <input type="number" id="audit-count" min="1" max="256" value="256"></label>
+    <button class="primary" id="btn-audit">核对区间</button>
+  </div>
+  <div class="msg">一次核对最多 256 块;分配信息与读回字节取自同一时点(范围内写块/打洞会等待核对结束,范围外照常读写)。</div>
+  <div id="alloc-warn" class="warn-banner" hidden></div>
+  <div id="audit-result" hidden>
+    <div class="grid" style="margin-top:10px">
+      <div class="metric"><div class="k">空洞(读零、不占盘)</div><div class="v cls-hole" id="au-hole">-</div></div>
+      <div class="metric"><div class="k">占盘全零(含预分配未写入)</div><div class="v cls-zero_allocated" id="au-zero-alloc">-</div></div>
+      <div class="metric"><div class="k">非零块</div><div class="v cls-nonzero" id="au-nonzero">-</div></div>
+    </div>
+    <div class="audit-meta" id="audit-meta"></div>
+    <table style="margin-top:8px">
+      <thead><tr><th>类别</th><th>连续区间(起始块..结束块)</th><th>块数</th></tr></thead>
+      <tbody id="audit-body"></tbody>
+    </table>
   </div>
 </div>
 
@@ -155,6 +184,27 @@ async function refresh() {
       $("fail-body").innerHTML = s.failed.map(f =>
         `<tr><td class="fail">${f.block}</td><td>${f.error}</td></tr>`).join("");
     } else fw.hidden = true;
+
+    // 底层文件系统能否提供分配信息
+    const aw = $("alloc-warn");
+    if (s.allocation_supported === false) {
+      aw.hidden = false;
+      aw.textContent = "当前底层文件系统无法提供块分配信息:" + (s.allocation_error || "") +
+        "。区间核对只能给出读零/非零结果,无法区分空洞与占盘零块。";
+      $("btn-audit").disabled = true;
+    } else if (s.allocation_degraded) {
+      aw.hidden = false;
+      aw.textContent = "降级模式:FIEMAP 不可用,改用 SEEK_DATA/SEEK_HOLE。已写块与普通洞可区分," +
+        "但预分配未写入(unwritten)块可能被归为空洞,结果仅供参考。";
+      $("btn-audit").disabled = false;
+    } else {
+      aw.hidden = true;
+      $("btn-audit").disabled = false;
+    }
+    if (s.max_audit_blocks) {
+      $("audit-max").textContent = s.max_audit_blocks;
+      $("audit-count").max = s.max_audit_blocks;
+    }
   } catch (e) { /* 轮询失败不打扰 */ }
 }
 setInterval(refresh, 1000);
@@ -208,6 +258,38 @@ $("btn-write").onclick = async () => {
     else { $("write-result").textContent = `块 ${r.block} 写入成功,回读一致=${r.readback_ok}`; toast("写入成功且回读一致","ok"); }
     refresh();
   } catch(e){ toast(e.message,"err"); }
+};
+
+const CLASS_TEXT = {
+  hole: "空洞(全零、不占盘)",
+  zero_allocated: "占盘全零(含预分配未写入)",
+  nonzero: "非零块"
+};
+$("btn-audit").onclick = async () => {
+  const start = Number($("audit-start").value);
+  const count = Number($("audit-count").value);
+  if (!Number.isInteger(start) || start < 0) { toast("起始块号必须是非负整数","err"); return; }
+  if (!Number.isInteger(count) || count < 1 || count > Number($("audit-max").textContent)) {
+    toast(`块数须为 1..${$("audit-max").textContent} 的整数`,"err"); return;
+  }
+  try {
+    const r = await api(`/api/audit?start=${start}&count=${count}`);
+    $("audit-result").hidden = false;
+    $("au-hole").textContent = r.summary.hole;
+    $("au-zero-alloc").textContent = r.summary.zero_allocated;
+    $("au-nonzero").textContent = r.summary.nonzero;
+    $("audit-meta").textContent =
+      `区间 块 ${r.start_block}..${r.start_block + r.count - 1} · 分配信息来源:${r.allocation_source}` +
+      `${r.degraded ? "(降级:预分配未写入块可能误判为空洞)" : ""} · ${r.attempts_note}`;
+    $("audit-body").innerHTML = r.ranges.map(g =>
+      `<tr><td class="cls-${g.class}">${CLASS_TEXT[g.class]}</td>` +
+      `<td>${g.start}..${g.end}</td><td>${g.count}</td></tr>`).join("");
+    toast(`核对完成:空洞 ${r.summary.hole} / 占盘零块 ${r.summary.zero_allocated} / 非零 ${r.summary.nonzero}`, "ok");
+  } catch(e){
+    if (String(e.message).includes("持续变化") || String(e.message).includes("变化"))
+      toast("区间正在变化,请稍后重查:" + e.message, "err");
+    else toast(e.message, "err");
+  }
 };
 </script>
 </body>
