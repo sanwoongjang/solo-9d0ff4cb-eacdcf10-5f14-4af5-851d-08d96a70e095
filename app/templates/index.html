@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAW 镜像在线整理台</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --accent:#0969da; --warn:#9a6700; --err:#cf222e; --ok:#1a7f37; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; background: var(--bg); color: #1f2328; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .card { background: #fff; border: 1px solid var(--bd); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .metric { border: 1px solid var(--bd); border-radius: 6px; padding: 10px 12px; }
+  .metric .k { font-size: 12px; color: #57606a; }
+  .metric .v { font-size: 18px; font-weight: 600; margin-top: 4px; word-break: break-all; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  button { border: 1px solid var(--bd); background: #f6f8fa; border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 14px; }
+  button:hover { background: #eaeef2; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input, select, textarea { border: 1px solid var(--bd); border-radius: 6px; padding: 7px 10px; font-size: 14px; font-family: ui-monospace, monospace; }
+  input[type=number] { width: 110px; }
+  textarea { width: 100%; min-height: 90px; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .state-idle, .state-done, .state-canceled { background:#dafbe1; color: var(--ok); }
+  .state-scanning, .state-reclaiming { background:#ddf4ff; color: var(--accent); }
+  .state-paused { background:#fff8c5; color: var(--warn); }
+  .state-error { background:#ffebe9; color: var(--err); }
+  .msg { color: #57606a; font-size: 13px; margin-top: 6px; }
+  .blocks { font-family: ui-monospace, monospace; font-size: 12px; max-height: 120px; overflow:auto; background:#f6f8fa; border:1px solid var(--bd); border-radius:6px; padding:8px; margin-top:8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
+  th, td { border: 1px solid var(--bd); padding: 6px 8px; text-align: left; }
+  .fail { color: var(--err); font-weight: 600; }
+  #toast { position: fixed; right: 20px; bottom: 20px; max-width: 380px; }
+  .toast-item { border-radius: 6px; padding: 10px 14px; margin-top: 8px; color:#fff; font-size: 13px; }
+  .toast-ok { background: var(--ok); } .toast-err { background: var(--err); } .toast-info { background: var(--accent); }
+  label { font-size: 13px; color:#57606a; }
+  code { background:#eff1f3; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<h1>RAW 镜像在线整理台 · {{ image_path }}</h1>
+
+<div class="card">
+  <div class="grid">
+    <div class="metric"><div class="k">镜像表观长度(字节)</div><div class="v" id="m-size">-</div></div>
+    <div class="metric"><div class="k">实际占用磁盘(字节)</div><div class="v" id="m-alloc">-</div></div>
+    <div class="metric"><div class="k">已回收空间(字节)</div><div class="v" id="m-saved">-</div></div>
+    <div class="metric"><div class="k">总块数 / 块大小</div><div class="v"><span id="m-blocks">-</span> / {{ block_size }} B</div></div>
+    <div class="metric"><div class="k">全零块 / 待释放 / 已释放</div><div class="v"><span id="m-zero">-</span> / <span id="m-pending">-</span> / <span id="m-done">-</span></div></div>
+    <div class="metric"><div class="k">跳过块数</div><div class="v" id="m-skip">-</div></div>
+    <div class="metric"><div class="k">整理状态</div><div class="v"><span id="m-state" class="pill">-</span></div></div>
+  </div>
+  <div class="msg" id="m-msg"></div>
+</div>
+
+<div class="card">
+  <strong>整理任务</strong>
+  <div class="row">
+    <label>写入冲突策略
+      <select id="policy">
+        <option value="wait">wait —— 等该块整理完再写</option>
+        <option value="skip">skip —— 跳过该块先写其他块</option>
+      </select>
+    </label>
+    <button class="primary" id="btn-start">扫描零块(释放前自动暂停)</button>
+    <button id="btn-pause" disabled>暂停</button>
+    <button id="btn-resume" disabled>继续释放</button>
+    <button id="btn-cancel" disabled>取消</button>
+  </div>
+  <div class="msg">流程:扫描 → <b>暂停等待值班员确认</b> → 继续逐块 <code>punch hole</code>;暂停时其他块照常读写。</div>
+  <div class="blocks" id="zero-list" hidden></div>
+  <div id="fail-wrap" hidden>
+    <table><thead><tr><th>释放失败块号</th><th>错误</th></tr></thead><tbody id="fail-body"></tbody></table>
+    <div class="msg">标记失败块后镜像仍可正常读写,可再次扫描整理。</div>
+  </div>
+</div>
+
+<div class="card">
+  <strong>块读写({{ block_size }} KiB 对齐)</strong>
+  <div class="row">
+    <label>块号 <input type="number" id="blk" min="0" value="0"></label>
+    <button id="btn-read">读块</button>
+    <button id="btn-read-raw">下载原始 4 KiB</button>
+  </div>
+  <div class="row">
+    <textarea id="blk-data" placeholder="十六进制形式,共 8192 个 hex 字符(4096 字节);也可用下方按钮填零/填样例"></textarea>
+  </div>
+  <div class="row">
+    <button id="btn-fill-zero">填全零</button>
+    <button id="btn-fill-demo">填样例 0xA5…</button>
+    <button id="btn-write">写块(按上方策略)</button>
+    <span id="write-result" class="msg"></span>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const BS = {{ block_size }};
+
+function toast(text, kind="info") {
+  const d = document.createElement("div");
+  d.className = `toast-item toast-${kind}`;
+  d.textContent = text;
+  $("toast").appendChild(d);
+  setTimeout(() => d.remove(), 4000);
+}
+async function api(path, opts={}) {
+  const r = await fetch(path, opts);
+  const ct = r.headers.get("content-type") || "";
+  if (!r.ok) {
+    let m = r.statusText;
+    if (ct.includes("json")) m = (await r.json()).error || m;
+    throw new Error(m);
+  }
+  return ct.includes("json") ? r.json() : r;
+}
+function fmt(n){ return Number(n).toLocaleString("zh-CN"); }
+
+async function refresh() {
+  try {
+    const s = await api("/api/status");
+    $("m-size").textContent = fmt(s.image_size);
+    $("m-alloc").textContent = fmt(s.allocated_bytes);
+    const saved = s.zero_block_count ? (s.reclaimed_count * BS) : 0;
+    $("m-saved").textContent = fmt(saved);
+    $("m-blocks").textContent = fmt(s.total_blocks);
+    $("m-zero").textContent = s.zero_block_count;
+    $("m-pending").textContent = s.pending_count;
+    $("m-done").textContent = s.reclaimed_count;
+    $("m-skip").textContent = s.skipped_count;
+    const st = $("m-state");
+    st.textContent = s.state;
+    st.className = `pill state-${s.state}`;
+    $("m-msg").textContent = s.message || "";
+
+    const running = ["scanning","paused","reclaiming"].includes(s.state);
+    $("btn-start").disabled = running;
+    $("btn-pause").disabled = !["scanning","reclaiming"].includes(s.state);
+    $("btn-resume").disabled = s.state !== "paused";
+    $("btn-cancel").disabled = !running;
+
+    const zl = $("zero-list");
+    if (s.zero_blocks.length) {
+      zl.hidden = false;
+      zl.textContent = "全零块号: " + s.zero_blocks.join(", ");
+    } else zl.hidden = true;
+
+    const fw = $("fail-wrap");
+    if (s.failed.length) {
+      fw.hidden = false;
+      $("fail-body").innerHTML = s.failed.map(f =>
+        `<tr><td class="fail">${f.block}</td><td>${f.error}</td></tr>`).join("");
+    } else fw.hidden = true;
+  } catch (e) { /* 轮询失败不打扰 */ }
+}
+setInterval(refresh, 1000);
+refresh();
+
+$("btn-start").onclick = async () => {
+  try { await api(`/api/reclaim/start?policy=${$("policy").value}`, {method:"POST"}); toast("已开始扫描,释放前会暂停","info"); refresh(); }
+  catch(e){ toast(e.message,"err"); }
+};
+$("btn-pause").onclick = async () => {
+  try { await api("/api/reclaim/pause", {method:"POST"}); toast("将在当前块处理完后暂停","info"); refresh(); }
+  catch(e){ toast(e.message,"err"); }
+};
+$("btn-resume").onclick = async () => {
+  try { await api("/api/reclaim/resume", {method:"POST"}); toast("继续释放","info"); refresh(); }
+  catch(e){ toast(e.message,"err"); }
+};
+$("btn-cancel").onclick = async () => {
+  try { await api("/api/reclaim/cancel", {method:"POST"}); toast("已取消","info"); refresh(); }
+  catch(e){ toast(e.message,"err"); }
+};
+
+$("btn-read").onclick = async () => {
+  try {
+    const s = await api(`/api/blocks/${$("blk").value}`);
+    $("blk-data").value = s.hex_full;
+    toast(`块 ${s.block} 已读出,all_zero=${s.all_zero},预览 ${s.hex_preview.slice(0,32)}…`, "info");
+  } catch(e){ toast(e.message,"err"); }
+};
+$("btn-read-raw").onclick = () => {
+  window.location = `/api/blocks/${$("blk").value}?raw=1`;
+};
+$("btn-fill-zero").onclick = () => { $("blk-data").value = "0".repeat(BS*2); };
+$("btn-fill-demo").onclick = () => { $("blk-data").value = "a5".repeat(BS); };
+
+function hexToBytes(hex) {
+  if (!/^[0-9a-fA-F]+$/.test(hex)) throw new Error("含非十六进制字符");
+  if (hex.length !== BS * 2) throw new Error(`需要 ${BS*2} 个 hex 字符,当前 ${hex.length}`);
+  const out = new Uint8Array(BS);
+  for (let i=0;i<BS;i++) out[i] = parseInt(hex.substr(i*2,2),16);
+  return out;
+}
+$("btn-write").onclick = async () => {
+  let body;
+  try { body = hexToBytes($("blk-data").value.trim()); }
+  catch(e){ toast(e.message,"err"); return; }
+  try {
+    const r = await api(`/api/blocks/${$("blk").value}?policy=${$("policy").value}`,
+      {method:"PUT", body});
+    if (r.skipped) { $("write-result").textContent = `块 ${r.block} 正在整理,本次写入已跳过(已登记跳过块)`; toast("写入已跳过","info"); }
+    else { $("write-result").textContent = `块 ${r.block} 写入成功,回读一致=${r.readback_ok}`; toast("写入成功且回读一致","ok"); }
+    refresh();
+  } catch(e){ toast(e.message,"err"); }
+};
+</script>
+</body>
+</html>

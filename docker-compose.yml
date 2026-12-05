@@ -1,0 +1,15 @@
+services:
+  disk-reclaim:
+    build: ./app
+    image: raw-disk-reclaim:latest
+    container_name: raw-disk-reclaim
+    ports:
+      - "8000:8000"
+    environment:
+      IMAGE_PATH: /data/disk.img
+    volumes:
+      - disk_data:/data
+    restart: unless-stopped
+
+volumes:
+  disk_data:
